@@ -105,6 +105,16 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
     },
+    /// Return the editable conversation messages and their revision.
+    /// Session instructions and tool configuration are not part of this snapshot.
+    GetContext,
+    /// Replace the conversation messages if the session still has the supplied
+    /// revision. The host validates the messages and refuses the whole change
+    /// when the revision is stale or the session is busy.
+    ReplaceContext {
+        expected_revision: u64,
+        messages: Vec<ContextMessage>,
+    },
     /// Request a per-category breakdown of the active session's context-window
     /// occupancy. Answered with [`Evt::ContextReport`].
     ContextReport,
@@ -260,6 +270,14 @@ pub enum Evt {
     /// Answer to [`Op::ContextReport`]: a per-category breakdown of the
     /// session's context-window occupancy at the time of the request.
     ContextReport(ContextBreakdown),
+    /// Answer to [`Op::GetContext`]: the conversation messages the client can
+    /// edit, with a revision for safe replacement.
+    ContextSnapshot(SessionContext),
+    /// Answer to [`Op::ReplaceContext`]: the host accepted the replacement.
+    ContextReplaced {
+        revision: u64,
+        message_count: usize,
+    },
     /// Answer to [`Op::RewindSession`]: the session's conversation, and the
     /// history a resume of it replays, now stand as they did just before
     /// input `to`. Never part of a resume replay.
@@ -994,6 +1012,45 @@ pub struct ContextWindow {
     pub limit_tokens: u32,
 }
 
+/// Editable conversation state returned by [`Op::GetContext`].
+///
+/// The revision changes whenever the host changes the conversation. Send it
+/// back with [`Op::ReplaceContext`] so a stale edit cannot overwrite newer
+/// messages. System instructions and tool configuration stay outside this
+/// object and cannot be replaced through this API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContext {
+    pub revision: u64,
+    pub messages: Vec<ContextMessage>,
+}
+
+/// One message in an editable conversation.
+///
+/// The object preserves its original JSON fields so a client can edit provider-
+/// specific structures without losing tool-call IDs or other metadata. The
+/// host validates message roles and fields before it accepts a replacement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ContextMessage(pub serde_json::Map<String, serde_json::Value>);
+
+impl ContextMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<serde_json::Value>) -> Self {
+        let mut fields = serde_json::Map::new();
+        fields.insert("role".into(), serde_json::Value::String(role.into()));
+        fields.insert("content".into(), content.into());
+        Self(fields)
+    }
+
+    pub fn with_field(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.0.insert(key.into(), value.into());
+        self
+    }
+}
+
 /// Per-category breakdown of context-window occupancy.
 ///
 /// `used_tokens` is anchored on the provider-reported occupancy once the
@@ -1087,10 +1144,10 @@ pub enum Scope {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContextBreakdown, Effort, Evt, Id, ModelSpec, Notice, Op, PermissionMode, PromptLevel,
-        ProviderSpec, QuestionAnswer, QuestionOption, QuestionReply, QuestionSpec, ReviewDecision,
-        Rollover, SessionInfo, SessionRequest, ToolDecision, ToolEnd, ToolEndStatus, ToolUse,
-        TurnEndStatus, TurnPauseReason, Usage, WeightClass,
+        ContextBreakdown, ContextMessage, Effort, Evt, Id, ModelSpec, Notice, Op, PermissionMode,
+        PromptLevel, ProviderSpec, QuestionAnswer, QuestionOption, QuestionReply, QuestionSpec,
+        ReviewDecision, Rollover, SessionContext, SessionInfo, SessionRequest, ToolDecision,
+        ToolEnd, ToolEndStatus, ToolUse, TurnEndStatus, TurnPauseReason, Usage, WeightClass,
     };
     use std::path::PathBuf;
 
@@ -1609,6 +1666,51 @@ mod tests {
                         decision: ReviewDecision::Deny,
                         message: Some("use the read-only endpoint".to_string()),
                     }]
+        ));
+    }
+
+    #[test]
+    fn session_context_edit_operations_serde_roundtrip() {
+        let mut assistant = ContextMessage::new("assistant", "I will inspect the project.");
+        assistant = assistant.with_field(
+            "tool_calls",
+            serde_json::json!([{"id":"call-1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}}]),
+        );
+        let snapshot = SessionContext {
+            revision: 7,
+            messages: vec![
+                ContextMessage::new("user", "Inspect this project."),
+                assistant,
+                ContextMessage::new("tool", "README.md").with_field("tool_call_id", "call-1"),
+            ],
+        };
+
+        let request = serde_json::to_value(Op::GetContext).expect("serialize request");
+        assert_eq!(request, serde_json::json!("GetContext"));
+        assert!(matches!(serde_json::from_value::<Op>(request).unwrap(), Op::GetContext));
+
+        let replace = Op::ReplaceContext {
+            expected_revision: snapshot.revision,
+            messages: snapshot.messages.clone(),
+        };
+        let value = serde_json::to_value(replace).expect("serialize replacement");
+        assert_eq!(value["ReplaceContext"]["expected_revision"], 7);
+        assert_eq!(value["ReplaceContext"]["messages"][1]["tool_calls"][0]["id"], "call-1");
+        assert!(
+            matches!(serde_json::from_value::<Op>(value).unwrap(), Op::ReplaceContext { expected_revision: 7, messages } if messages == snapshot.messages)
+        );
+
+        let event = Evt::ContextSnapshot(snapshot.clone());
+        let value = serde_json::to_value(event).expect("serialize snapshot");
+        assert!(
+            matches!(serde_json::from_value::<Evt>(value).unwrap(), Evt::ContextSnapshot(context) if context == snapshot)
+        );
+
+        let ack = Evt::ContextReplaced { revision: 8, message_count: 2 };
+        let value = serde_json::to_value(ack).expect("serialize acknowledgement");
+        assert!(matches!(
+            serde_json::from_value::<Evt>(value).unwrap(),
+            Evt::ContextReplaced { revision: 8, message_count: 2 }
         ));
     }
 

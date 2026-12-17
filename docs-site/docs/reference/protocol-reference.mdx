@@ -373,6 +373,36 @@ Manually trigger conversation compaction on the active session (what `/compact` 
 
 `Compact` is a struct variant in `v0.preview.90`; clients must send the empty object form when they have no instructions rather than the older bare string form.
 
+### GetContext
+
+Request the active conversation messages and their current revision. The snapshot contains conversation messages only, not system instructions or tool configuration. Available in hosts that implement context editing.
+
+```json
+{ "op": "GetContext", "id": "op_..." }
+```
+
+The host answers with [`ContextSnapshot`](#contextsnapshot).
+
+### ReplaceContext
+
+Replace the conversation messages from a context snapshot. Send the snapshot's revision unchanged. The host must refuse a stale revision or a session that is busy, and must validate the message sequence before applying it atomically. The replacement changes model context, not saved event history or system instructions.
+
+```json
+{
+  "op": {
+    "ReplaceContext": {
+      "expected_revision": 4,
+      "messages": [
+        { "role": "user", "content": "Continue with the API change." }
+      ]
+    }
+  },
+  "id": "op_..."
+}
+```
+
+The host answers with [`ContextReplaced`](#contextreplaced), or an `Error` event if it rejects the update. Clients should preserve every provider-specific message field they do not intend to edit. Older hosts do not support these operations.
+
 ### ContextReport
 
 Request a per-category breakdown of the active session's context-window occupancy (what `/context` sends). Answered with a [`ContextReport`](#contextreport-1) event.
@@ -734,6 +764,33 @@ Emitted when tracked work handed off by a tool call finishes, such as a Bash com
 ```
 
 `tool_use_id` identifies the original call. `exit_code` is the process exit code (`128 + signal` for signal termination), or `null` if the exit could not be observed. Clients can use it to settle the original running-job display. The event is persisted and replayed when the session resumes.
+
+### Context editing events
+
+#### ContextSnapshot
+
+Answer to [`GetContext`](#getcontext). `revision` identifies the conversation version. `messages` are the editable provider-neutral JSON message objects. The host does not expose system instructions or tool configuration in this event.
+
+```json
+{
+  "event": {
+    "ContextSnapshot": {
+      "revision": 4,
+      "messages": [
+        { "role": "user", "content": "Continue with the API change." }
+      ]
+    }
+  }
+}
+```
+
+#### ContextReplaced
+
+Acknowledges a successful [`ReplaceContext`](#replacecontext). The new revision can be used for the next edit.
+
+```json
+{ "event": { "ContextReplaced": { "revision": 5, "message_count": 1 } } }
+```
 
 ### Compaction events
 

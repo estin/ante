@@ -3,7 +3,7 @@
 
 //! The client end of one connection: an op sender and an event receiver.
 
-use ante_protocol_shape::{EventMsg, Evt, Id, Op, OpMsg, op_msg};
+use ante_protocol_shape::{ContextMessage, EventMsg, Evt, Id, Op, OpMsg, SessionContext, op_msg};
 use thiserror::Error;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, error::TrySendError};
 
@@ -80,6 +80,32 @@ impl Client {
         Ok(id)
     }
 
+    /// Ask the host for the editable conversation and its revision.
+    /// The matching response is [`Evt::ContextSnapshot`].
+    pub async fn request_context(&self) -> Result<Id, Closed> {
+        self.send(Op::GetContext).await
+    }
+
+    /// Replace the editable conversation from a prior snapshot. The host
+    /// refuses the update if its revision changed or the session is busy.
+    /// The matching response is [`Evt::ContextReplaced`], or an error event.
+    pub async fn replace_context(&self, context: SessionContext) -> Result<Id, Closed> {
+        self.send(Op::ReplaceContext {
+            expected_revision: context.revision,
+            messages: context.messages,
+        })
+        .await
+    }
+
+    /// Replace conversation messages with an explicit revision check.
+    pub async fn replace_context_messages(
+        &self,
+        expected_revision: u64,
+        messages: Vec<ContextMessage>,
+    ) -> Result<Id, Closed> {
+        self.send(Op::ReplaceContext { expected_revision, messages }).await
+    }
+
     /// The next event, or `None` once the connection has ended.
     pub async fn next_event(&mut self) -> Option<EventMsg> {
         self.receiver.recv().await
@@ -105,6 +131,31 @@ impl Client {
 mod tests {
     use super::*;
     use ante_protocol_shape::event_msg;
+
+    #[tokio::test]
+    async fn context_helpers_send_snapshot_and_replacement_ops() {
+        let (op_tx, mut op_rx) = tokio::sync::mpsc::channel(4);
+        let (_evt_tx, evt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_parts(OpSender::new(op_tx), evt_rx);
+
+        let request_id = client.request_context().await.expect("send context request");
+        let request = op_rx.recv().await.expect("queued request");
+        assert_eq!(request.id, request_id);
+        assert!(matches!(request.op, Op::GetContext));
+
+        let context = SessionContext {
+            revision: 12,
+            messages: vec![ContextMessage::new("user", "keep the API change")],
+        };
+        let replace_id = client.replace_context(context).await.expect("send replacement");
+        let replace = op_rx.recv().await.expect("queued replacement");
+        assert_eq!(replace.id, replace_id);
+        assert!(matches!(
+            replace.op,
+            Op::ReplaceContext { expected_revision: 12, messages }
+                if messages.len() == 1 && messages[0].0["content"] == "keep the API change"
+        ));
+    }
 
     #[tokio::test]
     async fn close_stops_at_goodbye_and_tolerates_a_gone_host() {
